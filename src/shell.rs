@@ -120,6 +120,20 @@ unsafe extern "system" fn callback(
     _: usize,
     _: usize,
 ) -> LRESULT {
+    // Winit rewrites extended styles when toggling click-through.
+    // Preserve the tool-window flag and prevent activation raising the layer over apps.
+    if w as usize == LAYER.load(Ordering::Acquire) && b != 0 {
+        if msg == WM_STYLECHANGING && a as i32 == GWL_EXSTYLE {
+            let style = &mut *(b as *mut STYLESTRUCT);
+            style.styleNew = (style.styleNew | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW;
+        }
+        if msg == WM_WINDOWPOSCHANGING {
+            let pos = &mut *(b as *mut WINDOWPOS);
+            if pos.hwndInsertAfter == HWND_TOP {
+                pos.flags |= SWP_NOZORDER;
+            }
+        }
+    }
     if msg == REQUEST {
         if (1..=6).contains(&a) {
             ACTION.store(a, Ordering::Release)
@@ -132,18 +146,14 @@ unsafe extern "system" fn callback(
         }
         if b == WM_RBUTTONUP as isize {
             let m = CreatePopupMenu();
-            for (i, s) in LABELS
-                .iter()
-                .chain(["Return to preview", "Quit"].iter())
-                .enumerate()
-            {
+            for (i, s) in LABELS.iter().chain(["Quit"].iter()).enumerate() {
                 AppendMenuW(m, MF_STRING, i + 1, wide(s).as_ptr());
             }
             let (x, y, ..) = cursor();
             SetForegroundWindow(w);
             let k = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, w, nil());
             DestroyMenu(m);
-            ACTION.store(k as _, Ordering::Release);
+            ACTION.store(if k == 7 { 8 } else { k as usize }, Ordering::Release);
         }
         return 0;
     }
@@ -192,50 +202,62 @@ pub fn start() -> bool {
     }
 }
 pub fn integrate(add: bool) -> std::io::Result<()> {
-    use std::os::windows::process::CommandExt;
-    let key = r"HKCU\Software\Classes\DesktopBackground\shell\DesktopFullOfStars";
-    let reg = |args: &[&str]| -> std::io::Result<()> {
-        let s = std::process::Command::new(
-            PathBuf::from(std::env::var_os("SystemRoot").unwrap()).join("System32/reg.exe"),
-        )
-        .args(args)
-        .creation_flags(0x08000000)
-        .status()?;
-        if s.success() {
+    use windows_sys::Win32::System::Registry::*;
+    const KEY: &str = r"Software\Classes\DesktopBackground\shell\DesktopFullOfStars";
+    fn result(code: u32) -> std::io::Result<()> {
+        if code == ERROR_SUCCESS {
             Ok(())
         } else {
-            Err(std::io::Error::other("Registry update failed"))
+            Err(std::io::Error::from_raw_os_error(code as i32))
         }
-    };
-    if !add {
-        return reg(&["delete", key, "/f"]);
     }
-    reg(&[
-        "add",
-        key,
-        "/v",
-        "MUIVerb",
-        "/d",
-        "Constellation Desktop",
-        "/f",
-    ])?;
-    reg(&["add", key, "/v", "SubCommands", "/d", "", "/f"])?;
-    for (i, name) in LABELS.iter().enumerate() {
-        let sub = format!(r"{key}\shell\{i}");
-        reg(&["add", &sub, "/ve", "/d", name, "/f"])?;
-        reg(&[
-            "add",
-            &format!(r"{sub}\command"),
-            "/ve",
-            "/d",
-            &format!(
-                "\"{}\" --menu={}",
-                std::env::current_exe()?.display(),
-                i + 1
-            ),
-            "/f",
-        ])?
+    fn set(path: &str, name: &str, value: &str) -> std::io::Result<()> {
+        let bytes = wide(value);
+        unsafe {
+            let mut handle = nil();
+            result(RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                wide(path).as_ptr(),
+                0,
+                nil(),
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                nil(),
+                &mut handle,
+                nil(),
+            ))?;
+            let code = RegSetValueExW(
+                handle,
+                wide(name).as_ptr(),
+                0,
+                REG_SZ,
+                bytes.as_ptr().cast(),
+                (bytes.len() * 2) as u32,
+            );
+            RegCloseKey(handle);
+            result(code)
+        }
     }
+    if add {
+        let exe = std::env::current_exe()?;
+        set(KEY, "MUIVerb", "Constellation Desktop")?;
+        set(KEY, "SubCommands", "")?;
+        for (idx, label) in LABELS.iter().enumerate() {
+            let sub = format!(r"{KEY}\shell\{idx}");
+            set(&sub, "", label)?;
+            set(
+                &format!(r"{sub}\command"),
+                "",
+                &format!(r#""{}" --menu={}"#, exe.display(), idx + 1),
+            )?;
+        }
+    } else {
+        let code = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(KEY).as_ptr()) };
+        if code != ERROR_FILE_NOT_FOUND {
+            result(code)?
+        }
+    }
+    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, nil(), nil()) }
     Ok(())
 }
 pub fn native_menu(hwnd: usize, path: &str) -> windows::core::Result<()> {
@@ -344,14 +366,59 @@ pub fn monitor(on: bool, ctx: eframe::egui::Context) {
     if on {
         std::thread::spawn(move || {
             let mut last = cursor();
+            let mut right = false;
             while GENERATION.load(Ordering::Relaxed) == id {
                 std::thread::sleep(std::time::Duration::from_millis(14));
                 let now = cursor();
+                let pressed = unsafe { GetAsyncKeyState(VK_RBUTTON as i32) < 0 };
+                if pressed && !right {
+                    if let Ok(mut origin) = ORIGIN.lock() {
+                        *origin = now.2.then(|| (std::time::Instant::now(), now.0, now.1));
+                    }
+                }
+                right = pressed;
                 if now != last && (now.2 || last.2 || now.3 != last.3) {
                     ctx.request_repaint();
                 }
                 last = now;
             }
         });
+    }
+}
+
+static LAYER: AtomicUsize = AtomicUsize::new(0);
+pub fn tool_window(hwnd: usize) {
+    unsafe {
+        let w = hwnd as HWND;
+        LAYER.store(hwnd, Ordering::Release);
+        let style = GetWindowLongW(w, GWL_EXSTYLE) as u32;
+        SetWindowLongW(
+            w,
+            GWL_EXSTYLE,
+            ((style | WS_EX_TOOLWINDOW) & !WS_EX_APPWINDOW) as i32,
+        );
+        SetWindowPos(
+            w,
+            HWND_BOTTOM,
+            0,
+            0,
+            0,
+            0,
+            SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE,
+        );
+    }
+}
+static ORIGIN: std::sync::Mutex<Option<(std::time::Instant, i32, i32)>> =
+    std::sync::Mutex::new(None);
+pub fn menu_origin() -> Option<(i32, i32)> {
+    let (time, x, y) = ORIGIN.lock().ok()?.take()?;
+    (time.elapsed().as_secs() < 30).then_some((x, y))
+}
+pub fn client_cursor(hwnd: usize) -> (i32, i32) {
+    unsafe {
+        let mut p = POINT { x: 0, y: 0 };
+        GetCursorPos(&mut p);
+        ScreenToClient(hwnd as _, &mut p);
+        (p.x, p.y)
     }
 }

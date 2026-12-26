@@ -51,3 +51,6 @@ pub fn tray(_: usize, _: bool) {}
 pub fn native_menu(_: usize, _: &str) -> std::io::Result<()> {
     Ok(())
 }
+pub fn menu_origin() -> Option<(i32, i32)> {
+    None
+}

@@ -41,8 +41,13 @@ pub fn run() -> eframe::Result {
     if !start() {
         return Ok(());
     }
+    let desktop = !std::env::args().any(|arg| arg == "--preview");
     let opt = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
+            .with_drag_and_drop(true)
+            .with_active(!desktop)
+            .with_decorations(!desktop)
+            .with_taskbar(!desktop)
             .with_inner_size([1100., 660.])
             .with_min_inner_size([580., 430.])
             .with_transparent(true),
@@ -87,6 +92,17 @@ pub fn run() -> eframe::Result {
             tray(hwnd, true);
             let mut app = App::default();
             app.sky = sky;
+            app.boot_desktop = desktop;
+            if desktop {
+                tool_window(hwnd);
+                if !app.sky.menu_disabled {
+                    std::thread::spawn(|| {
+                        if let Err(e) = integrate(true) {
+                            notice(&format!("Desktop menu unavailable: {e}. Right-click the tray icon to create stars."))
+                        }
+                    });
+                }
+            }
             app.hwnd = hwnd;
             app.tx = Some(tx);
             app.ir = Some(ir);
@@ -143,6 +159,9 @@ struct App {
     sky: Sky,
     hwnd: usize,
     desktop: bool,
+    boot_desktop: bool,
+    resize: Option<(usize, Pos2, Rect, bool)>,
+    outside: Option<Pos2>,
     pass: bool,
     settings: bool,
     menu: Option<Pos2>,
@@ -186,6 +205,8 @@ impl App {
     fn close(&mut self, c: &Context) {
         self.scan += 1;
         c.data_mut(|d| d.insert_temp(Id::new("scan"), self.scan));
+        self.resize = None;
+        self.outside = None;
         self.listing = None;
         self.open = None;
         self.menu = None;
@@ -212,7 +233,7 @@ impl App {
                 self.sky.lines = !self.sky.lines;
                 self.dirty = true
             }
-            7 => self.mode(c, false),
+            7 => self.settings = true,
             8 => c.send_viewport_cmd(ViewportCommand::Close),
             _ => {}
         }
@@ -285,7 +306,7 @@ impl App {
         } else {
             &s.members
         };
-        let mut new = None;
+
         let mut remove = None;
         let mut exit = false;
         let t = (self.timer.unwrap().elapsed().as_secs_f32() / 0.15).min(1.);
@@ -354,22 +375,17 @@ impl App {
                 ui.scope_builder(UiBuilder::new().max_rect(r.shrink(16.)), |ui| {
                     ui.horizontal(|ui| {
                         ui.add_sized(
-                            [r.width() - 235., 22.],
+                            [
+                                r.width() - if s.kind == Kind::Container { 78. } else { 170. },
+                                22.,
+                            ],
                             Label::new(RichText::new(&s.name).size(17.).color(Color32::WHITE))
                                 .truncate()
                                 .selectable(false),
                         );
-                        ui.label(RichText::new(list.len().to_string()).color(MINT));
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             exit = ui.button("×").clicked();
-                            if s.kind == Kind::Container {
-                                if ui.button("+ Folder").clicked() {
-                                    new = pick(true)
-                                }
-                                if ui.button("+ File").clicked() {
-                                    new = pick(false)
-                                }
-                            } else if ui.button("Open folder").clicked() {
+                            if s.kind == Kind::Folder && ui.button("Open folder").clicked() {
                                 launch(&s.path, "", "")
                             }
                         });
@@ -380,7 +396,7 @@ impl App {
                         ui.label(status);
                     } else if list.is_empty() {
                         ui.label(if s.kind == Kind::Container {
-                            "Add references above. Originals stay in place."
+                            "Drop files or folders here"
                         } else {
                             "Empty folder"
                         });
@@ -458,18 +474,92 @@ impl App {
                         });
                 });
             });
-        if let Some(p) = new {
-            if !s.members.contains(&p) {
-                self.sky.stars[i].members.push(p);
-                self.dirty = true;
-            }
-        }
         if let Some(j) = remove {
             self.sky.stars[i].members.remove(j);
             self.dirty = true;
         }
         if exit {
             self.close(c)
+        }
+    }
+    fn panel_input(
+        &mut self,
+        c: &Context,
+        i: usize,
+        b: Rect,
+        anchor: Pos2,
+        at: Pos2,
+        pressed: bool,
+        held: bool,
+        screen: Rect,
+    ) {
+        let left = b.center().x < anchor.x;
+        let grip = if left {
+            b.left_bottom() + vec2(16., -16.)
+        } else {
+            b.right_bottom() - vec2(16., 16.)
+        };
+        let p = c.layer_painter(LayerId::new(Order::Foreground, Id::new("grip")));
+        for d in [-3., 1., 5.] {
+            let a = grip + vec2(if left { -d } else { d }, d);
+            p.line_segment(
+                [a - vec2(0., 6.), a - vec2(if left { -6. } else { 6. }, 0.)],
+                Stroke::new(1., Color32::from_white_alpha(145)),
+            );
+        }
+        if at.distance(grip) < 16. || self.resize.is_some() {
+            c.set_cursor_icon(if left {
+                CursorIcon::ResizeNeSw
+            } else {
+                CursorIcon::ResizeNwSe
+            });
+            if pressed {
+                self.resize = Some((i, at, b, left))
+            }
+            if c.input(|input| input.pointer.button_double_clicked(PointerButton::Primary)) {
+                self.resize = None;
+                self.sky.stars[i].panel_size = None;
+                self.dirty = true;
+            }
+        }
+        if let Some((idx, start, old, west)) = self.resize {
+            if idx == i && at.x >= 0. && at.y >= 0. {
+                let delta = at - start;
+                let max_w = if west {
+                    old.right() - 8.
+                } else {
+                    screen.width() - old.left() - 8.
+                };
+                let size = [
+                    (old.width() + if west { -delta.x } else { delta.x })
+                        .clamp(280., max_w.max(280.)),
+                    (old.height() + delta.y * 2.).clamp(166., (screen.height() - 16.).max(166.)),
+                ];
+                if delta.length() > 1. {
+                    self.sky.stars[i].panel_size = Some(size);
+                    self.dirty = true
+                }
+            }
+            if !held {
+                self.resize = None
+            }
+        }
+        if b.contains(at) && self.sky.stars[i].kind == Kind::Container {
+            if c.input(|input| !input.raw.hovered_files.is_empty()) {
+                p.rect_stroke(b.shrink(3.), 18, Stroke::new(2., MINT), StrokeKind::Inside);
+            }
+            let files = c.input(|input| {
+                input
+                    .raw
+                    .dropped_files
+                    .iter()
+                    .filter_map(|f| f.path.clone()?.into_os_string().into_string().ok())
+                    .collect::<Vec<_>>()
+            });
+            if self.sky.stars[i].add_paths(files) {
+                self.dirty = true;
+                c.request_repaint();
+            }
         }
     }
     fn dialogs(&mut self, c: &Context, r: Rect) {
@@ -531,7 +621,7 @@ impl App {
                             ui.text_edit_singleline(&mut s.cwd);
                         }
                     } else {
-                        ui.label("Click the star to add file and folder references.");
+                        ui.label("Drop files or folders into the open panel.");
                     }
                     ui.separator();
                     ui.horizontal(|ui| {
@@ -579,7 +669,6 @@ impl App {
             }
         }
         if self.settings {
-            let mut mode = None;
             let mut done = false;
             let mut action = None;
             Window::new("Constellation Desktop").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER,Vec2::ZERO).show(c,|ui|{
@@ -591,21 +680,18 @@ impl App {
  ui.add(Slider::new(&mut self.sky.intensity,0.0..=0.65).text("Twinkle depth"));
  ui.add(Slider::new(&mut self.sky.speed,0.2..=3.).text("Animation speed"));
  ui.separator();ui.checkbox(&mut self.sky.left,"Prefer opening to the left");
- ui.add(Slider::new(&mut self.sky.width,380.0..=900.).text("Panel width"));
- ui.add(Slider::new(&mut self.sky.height,190.0..=630.).text("Panel height"));
  ui.add(Slider::new(&mut self.sky.opacity,0.35..=1.).text("Glass opacity"));
  ui.separator();ui.label(RichText::new("WALLPAPER").color(MINT));
  ui.horizontal(|ui|{for(i,name)in PAPER.iter().enumerate(){ui.selectable_value(&mut self.sky.wallpaper,i,*name);}});
  if ui.button("Apply selection to Windows wallpaper").clicked(){apply_wallpaper(&background(self.sky.wallpaper))}
  ui.separator();
  ui.horizontal(|ui|{
- for (install,title) in [(true,"Add Windows desktop menu"),(false,"Remove menu")]{if ui.button(title).clicked(){if let Err(e)=integrate(install){notice(&e.to_string())}}}
+ for (install,title) in [(true,"Add Windows desktop menu"),(false,"Remove menu")]{if ui.button(title).clicked(){match integrate(install){Ok(())=>{self.sky.menu_disabled=!install;self.dirty=true},Err(e)=>notice(&e.to_string())}}}
  });
  ui.label("Right-drag between stars to link or unlink. Right-click a star to edit. Double-click empty sky to toggle lines.");
  ui.label("Desktop mode uses the current Windows wallpaper. Use the tray icon to return here.");
  });
- ui.separator();ui.horizontal(|ui|{if ui.button(if self.desktop{"Return to preview"}else{"Try desktop layer"}).clicked(){mode=Some(!self.desktop)}
- done=ui.button("Done").clicked();if ui.button("Quit").clicked(){c.send_viewport_cmd(ViewportCommand::Close)}});
+ ui.separator();ui.horizontal(|ui|{done=ui.button("Done").clicked();if ui.button("Quit").clicked(){c.send_viewport_cmd(ViewportCommand::Close)}});
  });
             if c.input(|i| i.pointer.any_released()) {
                 self.dirty = true
@@ -613,9 +699,6 @@ impl App {
             if done {
                 self.settings = false;
                 self.dirty = true
-            }
-            if let Some(on) = mode {
-                self.mode(c, on)
             }
             if let Some(k) = action {
                 self.act(
@@ -651,6 +734,12 @@ impl eframe::App for App {
 }
 impl App {
     fn draw(&mut self, c: &Context) {
+        if self.boot_desktop {
+            self.boot_desktop = false;
+            self.mode(c, true);
+            c.request_repaint();
+            return;
+        }
         let r = c.screen_rect();
         let w = r.width();
         let h = r.height();
@@ -670,7 +759,10 @@ impl App {
         let cmd = ACTION.swap(0, Ordering::AcqRel);
         if cmd != 0 {
             let pos = if self.desktop {
-                let (x, y, ..) = cursor();
+                let (x, y) = menu_origin().unwrap_or_else(|| {
+                    let (x, y, ..) = cursor();
+                    (x, y)
+                });
                 let wr = work();
                 pos2((x - wr.left) as f32, (y - wr.top) as f32) / c.pixels_per_point()
             } else {
@@ -684,7 +776,7 @@ impl App {
                 self.edit = None;
                 self.settings = false
             } else if self.desktop {
-                self.mode(c, false)
+                self.settings = true
             } else {
                 self.settings = true
             }
@@ -748,24 +840,51 @@ impl App {
         };
         let panel = self.open.map(|i| {
             let a = points[i];
-            let pw = self.sky.width.min(w - 16.);
-            let ph = self.sky.height.min(h - 16.);
+            let s = &self.sky.stars[i];
+            let count = self
+                .listing
+                .as_ref()
+                .map_or(s.members.len(), |l| l.items.len());
+            let [pw, ph] = s.dimensions(count);
+            let pw = pw.min((w - 16.).max(1.));
+            let ph = ph.min((h - 16.).max(1.));
             let (x, y) = place(a.x, a.y, pw, ph, w, h, self.sky.left);
             Rect::from_min_size(pos2(x, y), vec2(pw, ph))
         });
         let modal = self.settings || self.edit.is_some() || self.menu.is_some();
         let over = |at| panel.is_some_and(|b| b.contains(at));
+        let mut drop_point = m;
+        #[cfg(windows)]
+        if !self.desktop && c.input(|i| !i.raw.dropped_files.is_empty()) {
+            let (x, y) = client_cursor(self.hwnd);
+            drop_point = pos2(x as f32, y as f32) / c.pixels_per_point();
+        }
         if self.desktop {
             let (x, y, desk, down) = cursor();
             let wr = work();
             let raw = pos2((x - wr.left) as f32, (y - wr.top) as f32) / c.pixels_per_point();
-            let pass = !modal && !held && self.drag.is_none() && hit(raw).is_none() && !over(raw);
+            drop_point = raw;
+            let pass = self.resize.is_none()
+                && !modal
+                && !held
+                && self.drag.is_none()
+                && hit(raw).is_none()
+                && !over(raw);
             if pass != self.pass {
                 self.pass = pass;
                 c.send_viewport_cmd(ViewportCommand::MousePassthrough(pass))
             }
+            // Explorer starts a file drag outside our window. Wait for release
+            // before dismissing a panel and keep it open across Explorer visits.
+            if !down && self.prev_down {
+                if let Some(start) = self.outside.take() {
+                    if desk && pass && raw.distance(start) < 5. {
+                        self.close(c)
+                    }
+                }
+            }
             if pass && down && !self.prev_down {
-                self.close(c);
+                self.outside = Some(raw);
                 if desk && r.contains(raw) {
                     if self.click.is_some_and(|(t, a, b)| {
                         t.elapsed().as_millis() <= double_time() as u128
@@ -853,7 +972,7 @@ impl App {
                 Color32::LIGHT_RED,
             );
         }
-        if !modal {
+        if !modal && self.resize.is_none() {
             if let Some(i) = active {
                 c.set_cursor_icon(CursorIcon::PointingHand);
                 let a = points[i];
@@ -917,7 +1036,10 @@ impl App {
             }
         }
         if let (Some(i), Some(b)) = (self.open, panel) {
-            self.panel(c, i, b)
+            self.panel(c, i, b);
+            if self.open == Some(i) && !modal {
+                self.panel_input(c, i, b, points[i], drop_point, l, held, r);
+            }
         }
         self.dialogs(c, r);
         if self.dirty && !held {
@@ -935,6 +1057,45 @@ impl App {
 #[cfg(all(test, not(windows)))]
 mod tests {
     use super::*;
+    #[test]
+    fn drag_drop_and_grip() {
+        let c = Context::default();
+        let mut app = App::default();
+        app.sky.stars.push(Star::new(Kind::Container, 0.1, 0.5));
+        let b = Rect::from_min_size(pos2(100., 100.), vec2(303., 167.));
+        let screen = Rect::from_min_size(Pos2::ZERO, vec2(960., 640.));
+        let frame = |a: &mut App, at: Pos2, pressed: bool, held: bool, paths: &[&str]| {
+            let input = RawInput {
+                screen_rect: Some(screen),
+                dropped_files: paths
+                    .iter()
+                    .map(|s| DroppedFile {
+                        path: Some(PathBuf::from(s)),
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            };
+            let _ = c.run(input, |ctx| {
+                a.panel_input(ctx, 0, b, pos2(82., 180.), at, pressed, held, screen)
+            });
+        };
+        frame(&mut app, pos2(50., 50.), false, false, &["ignored"]);
+        assert!(app.sky.stars[0].members.is_empty());
+        frame(
+            &mut app,
+            b.center(),
+            false,
+            false,
+            &["D:/a.txt", "D:/Folder", "D:/a.txt"],
+        );
+        assert_eq!(app.sky.stars[0].members, ["D:/a.txt", "D:/Folder"]);
+        let grip = b.right_bottom() - Vec2::splat(16.);
+        frame(&mut app, grip, true, true, &[]);
+        frame(&mut app, grip + vec2(80., 25.), false, false, &[]);
+        assert_eq!(app.sky.stars[0].panel_size, Some([383., 217.]));
+        app.dirty = false;
+    }
     #[test]
     fn pointer_sequence() {
         let ctx = Context::default();

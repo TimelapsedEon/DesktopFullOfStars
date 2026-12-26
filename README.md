@@ -1,36 +1,33 @@
-# Desktop Full of Stars
+# Desktop Full of Stars 0.2.0
 
-A Windows x64 launcher built in Rust. Every star is a user-created reference. All wallpapers use the same star styling and glass panel. The primary display desktop layer is experimental. This is a first test build, not a drop-in replacement for all Explorer or Fences behavior.
+A Windows x64 desktop launcher built in Rust with egui and OpenGL. All stars are user-created. Wallpapers are ordinary PNGs independent of the layout.
 
-## Try it
+## First run or upgrade
 
-Extract the entire portable ZIP, keeping the wallpapers folder beside DesktopFullOfStars.exe. Start the EXE as your regular Windows user. A resizable preview opens with an empty sky. No background, icon visibility, startup entry or registry menu changes on first launch.
+1. Quit the previous version through its tray icon. Extract the ZIP into a permanent location, keeping wallpapers beside DesktopFullOfStars.exe. Run as your regular Windows user so Explorer can drag items to it.
+2. The app starts on the primary desktop with the existing wallpaper. It creates a tray icon and automatically registers a per-user **Constellation Desktop** submenu on the Windows desktop background. It requests a transparent bottom tool window excluded from Alt+Tab and the taskbar. No startup service or Explorer replacement. Existing desktop icons and Fences remain under your control.
+3. Right-click blank desktop space, then choose **Constellation Desktop → Create Star – Container**. Name it, save and click the new star. You can also right-click the system tray icon to create a star. Star placement from the desktop menu uses a sampled right-click location. Drag the star to refine it.
+4. Drop one or several files and folders from Explorer into the open glass panel. This adds references without moving originals. Hover a tile and press Delete to unlink it. Native Windows context-menu operations affect the real files.
+5. The panel sizes itself to its contents, scrolls larger collections, and flips inward near edges. Drag the marked bottom corner away from the star to set a custom size for that panel. Double-click the grip to return to automatic sizing.
+6. A **Folder** star follows a real directory. Drops only populate virtual containers. A **File** star opens the associated file or executable. A **Command** star accepts a program, arguments and working directory. Only use trusted commands and layouts.
+7. Left-drag to position a star. Right-drag between stars to link or unlink. Double-click blank desktop to toggle connections. Right-click a star to edit or remove. A blank desktop drop never creates stars.
 
-1. Right-click the preview and choose **Create Star – Container**. Enter a name and save. Click the new star, then add a file and a folder. The paths can point to different drives. Hover over a member and press Delete to remove only its reference. Windows context-menu operations on members affect the actual files.
-2. Add a **Folder** star near the right edge. Browse to a small test directory. Click the star to check inward placement. A panel opens to the right when it fits. F10 lets you prefer the left. Click the same star again or click outside to collapse.
-3. Left-drag a star to reposition it. Right-drag from one star to another to connect them. Repeat to unlink. Double-click blank sky to toggle lines. Right-click a star to edit or remove it.
-4. A **File** star opens a file, shortcut or executable. **Command** uses Windows ShellExecute with separate program, argument and working directory fields. For example, use notepad.exe and a quoted text file path. There is no implicit shell interpreter. Use only commands and layout files you trust.
-5. Press **F10** for panel dimensions, opacity, animations, wallpaper preview, desktop integration and Quit. Changing the preview image leaves Windows alone. The explicit Apply button changes the real wallpaper. Restore it through Windows Personalization. Keep the wallpaper files in place while in use.
+## Controls and removal
 
-## Desktop trial and removal
+Left-click the tray icon to open settings. Right-click it to quit. F10 works with the layer focused. Escape dismisses a panel or dialog. Start with the optional --preview argument for windowed diagnostics after quitting the running instance. Settings lets you select and explicitly apply a Windows wallpaper. Restore previous wallpaper using Windows Personalization.
 
-Choose **Try desktop layer** in settings. The app requests a transparent bottom window across the primary work area and passes empty areas through to Explorer. Desktop mode uses your current Windows wallpaper. If you want a clean sky, use Windows desktop View > Show desktop icons to toggle their visibility manually. Leave Fences installed until testing is complete. Fences may also respond to double clicks.
+Settings > Remove menu unregisters the submenu and remembers the opt-out. Do this before deleting the portable app. To remove a leftover menu via PowerShell:
 
-The tray icon opens settings. Right-click it to create a star, return to preview or quit. Escape closes a dialog or panel, then returns from desktop mode to preview. Alt+F4 closes the focused app. Relaunching starts in preview.
+    Remove-Item -LiteralPath 'HKCU\Software\Classes\DesktopBackground\shell\DesktopFullOfStars' -Recurse
 
-**Add Windows desktop menu** is optional. This adds a per-user submenu under HKCU\\Software\\Classes\\DesktopBackground\\shell\\DesktopFullOfStars. Use **Remove menu** before moving or deleting the EXE. If necessary remove just that key with PowerShell:
+The layout lives at %LOCALAPPDATA%\DesktopFullOfStars\sky.json. Back it up before testing. Old star positions, connections and references load directly. Old global panel dimensions are ignored.
 
-    Remove-Item -LiteralPath 'HKCU:\\Software\\Classes\\DesktopBackground\\shell\\DesktopFullOfStars' -Recurse
+## Validation and limitations
 
-Settings, positions and paths live in %LOCALAPPDATA%\\DesktopFullOfStars\\sky.json. Back up this file before experimentation. To reset, quit and rename it. No installer, startup service, cloud sync or telemetry.
+Cross-compiled for x64 Windows with Rust 1.88 and MinGW-w64. Seven Linux tests cover geometry, graph edits, persistence, migration and headless pointer/drop/resize events. Native Windows Explorer drag-and-drop, menu registration, GPU transparency, Win+D behavior, DPI and interactions with Fences still require Windows validation. The desktop surface is an independent tool window. It does not inject into Explorer or automatically hide desktop icons. Fences can also consume double-clicks.
 
-## Engineering notes
-
-- Rust, eframe/egui and glow use OpenGL. The custom panel draws rounded translucent surfaces with highlight layers. No live backdrop blur. Wallpaper PNGs are independent assets.
-- Folder contents are enumerated on a worker and refreshed on directory timestamp changes roughly once per second while open. Only visible rows request Shell icons. A virtual container stores path references. Native right-click menus are requested from IContextMenu. Some third-party dynamic submenus may not work.
-- Preview mouse and layout tests are headless on Linux with mocked OS boundaries. Windows Shell behavior, OpenGL transparency, tray recovery, DPI, Win+D, desktop stacking and coexistence with other shell software require native validation. Desktop click detection samples the mouse and can miss rapid transitions. Placement through the tray or Explorer menu is approximate. Drag to refine.
-- Single primary display. No automatic icon import, multi-select, item drag/drop, physical file management shortcuts, recursive navigation inside panels or subordinate constellations. Folder items open in their associated Windows application. Animated effects request periodic repaints. No hardware benchmarks yet.
+Folder enumeration runs on a worker and refreshes on directory timestamp changes. Members open via Windows Shell. Third-party context menu extensions may have limitations. No live background blur, drag-out, internal reordering or physical file transfers. Primary monitor only.
 
 ## Local builds
 
-Install stable Rust with an x64 Windows toolchain. Run build.ps1 from PowerShell. The script runs tests, creates dist/DesktopFullOfStars and packages it. No GitHub Actions required. Tested cross-build toolchain is Rust 1.88.0 with MinGW-w64. On Linux run cargo test --locked for the model and headless interaction tests, then cargo build --locked --release --target x86_64-pc-windows-gnu with a matching linker installed.
+On Windows run build.ps1 with Rust installed. For Linux use cargo test --locked and cargo build --locked --release --target x86_64-pc-windows-gnu with a matching linker. No GitHub Actions required.

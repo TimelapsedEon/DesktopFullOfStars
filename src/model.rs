@@ -14,10 +14,38 @@ pub struct Star {
     pub args: String,
     pub cwd: String,
     pub members: Vec<String>,
+    #[serde(default)]
+    pub panel_size: Option<[f32; 2]>,
     pub x: f32,
     pub y: f32,
 }
 impl Star {
+    pub fn add_paths(&mut self, paths: impl IntoIterator<Item = String>) -> bool {
+        if self.kind != Kind::Container {
+            return false;
+        }
+        let n = self.members.len();
+        for path in paths {
+            if !path.is_empty() && !self.members.iter().any(|p| p.eq_ignore_ascii_case(&path)) {
+                self.members.push(path)
+            }
+        }
+        n != self.members.len()
+    }
+    pub fn dimensions(&self, count: usize) -> [f32; 2] {
+        self.panel_size.unwrap_or_else(|| {
+            let columns = if count > 16 {
+                5
+            } else if count > 9 {
+                4
+            } else {
+                3
+            };
+            let rows = count.div_ceil(columns).clamp(1, 4);
+            [45. + columns as f32 * 86., 85. + rows as f32 * 82.]
+        })
+    }
+
     pub fn new(kind: Kind, x: f32, y: f32) -> Self {
         Self {
             kind,
@@ -26,6 +54,7 @@ impl Star {
             args: String::new(),
             cwd: String::new(),
             members: vec![],
+            panel_size: None,
             x,
             y,
         }
@@ -44,8 +73,7 @@ pub struct Sky {
     pub intensity: f32,
     pub speed: f32,
     pub opacity: f32,
-    pub width: f32,
-    pub height: f32,
+    pub menu_disabled: bool,
     pub size: f32,
 }
 impl Default for Sky {
@@ -61,8 +89,7 @@ impl Default for Sky {
             intensity: 0.22,
             speed: 1.,
             opacity: 0.88,
-            width: 420.,
-            height: 320.,
+            menu_disabled: false,
             size: 1.,
         }
     }
@@ -155,4 +182,18 @@ mod tests {
         let r: Sky = serde_json::from_str(&serde_json::to_string(&s).unwrap()).unwrap();
         assert_eq!(r.stars[0].members, ["D:/星"]);
     }
+}
+#[test]
+fn old_layout_and_independent_sizes() {
+    let old = r#"{"width":840,"height":620,"stars":[{"kind":"Container","name":"Test","x":0.25,"y":0.3,"path":"","cwd":"","args":"","members":["D:/sample.txt"]}]}"#;
+    let mut sky: Sky = serde_json::from_str(old).unwrap();
+    let s = &mut sky.stars[0];
+    assert_eq!(s.members, ["D:/sample.txt"]);
+    assert!(s.dimensions(12)[1] > s.dimensions(1)[1]);
+    s.panel_size = Some([400., 240.]);
+    let mut folder = Star::new(Kind::Folder, 0.5, 0.5);
+    assert!(!folder.add_paths(["untouched".into()]));
+    assert_ne!(folder.dimensions(1), s.dimensions(1));
+    let saved: Sky = serde_json::from_str(&serde_json::to_string(&sky).unwrap()).unwrap();
+    assert_eq!(saved.stars[0].dimensions(100), [400., 240.]);
 }
