@@ -1,0 +1,986 @@
+use crate::{model::*, shell::*};
+#[cfg(windows)]
+use eframe::egui::*;
+#[cfg(not(windows))]
+use egui::*;
+#[cfg(windows)]
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+use std::{
+    collections::HashMap,
+    fs,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::Ordering,
+        mpsc::{self, Receiver, Sender},
+    },
+    time::{Duration, Instant},
+};
+const PAPER: [&str; 3] = ["Black", "Observer", "Campsite"];
+const MINT: Color32 = Color32::from_rgb(139, 239, 215);
+fn label(s: &str) -> String {
+    Path::new(s)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or(s)
+        .to_owned()
+}
+fn background(i: usize) -> PathBuf {
+    std::env::current_exe()
+        .unwrap()
+        .parent()
+        .unwrap()
+        .join("wallpapers")
+        .join(format!("{}.png", PAPER[i]))
+}
+fn config() -> PathBuf {
+    data().join("sky.json")
+}
+#[cfg(windows)]
+pub fn run() -> eframe::Result {
+    sta();
+    if !start() {
+        return Ok(());
+    }
+    let opt = eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_inner_size([1100., 660.])
+            .with_min_inner_size([580., 430.])
+            .with_transparent(true),
+        renderer: eframe::Renderer::Glow,
+        ..Default::default()
+    };
+    eframe::run_native(
+        TITLE,
+        opt,
+        Box::new(|cc| {
+            let hwnd = match cc.window_handle()?.as_raw() {
+                RawWindowHandle::Win32(h) => h.hwnd.get() as usize,
+                _ => unreachable!(),
+            };
+            let mut style = (*cc.egui_ctx.style()).clone();
+            style.visuals = Visuals::dark();
+            style.visuals.window_fill = Color32::from_rgba_unmultiplied(14, 24, 35, 247);
+            style.visuals.selection.bg_fill = Color32::from_rgb(32, 110, 105);
+            style.visuals.hyperlink_color = MINT;
+            cc.egui_ctx.set_style(style);
+            let sky: Sky = if config().exists() {
+                serde_json::from_slice(&fs::read(config())?)?
+            } else {
+                Sky::default()
+            };
+            if sky.wallpaper > 2 || sky.links.iter().any(|&(a, b)| a.max(b) >= sky.stars.len()) {
+                return Err("Invalid sky.json indices".into());
+            }
+            let (tx, rx) = mpsc::channel::<String>();
+            let (it, ir) = mpsc::channel();
+            let ctx = cc.egui_ctx.clone();
+            std::thread::spawn(move || {
+                sta();
+                while let Ok(path) = rx.recv() {
+                    let im = icon(&path);
+                    if it.send((path, im)).is_err() {
+                        break;
+                    }
+                    ctx.request_repaint();
+                }
+            });
+            tray(hwnd, true);
+            let mut app = App::default();
+            app.sky = sky;
+            app.hwnd = hwnd;
+            app.tx = Some(tx);
+            app.ir = Some(ir);
+            Ok(Box::new(app))
+        }),
+    )
+}
+struct Listing {
+    rx: Receiver<Result<Vec<String>, String>>,
+    items: Vec<String>,
+    status: String,
+}
+fn listing(path: String, ctx: Context, token: u64) -> Listing {
+    let (tx, rx) = mpsc::sync_channel(1);
+    std::thread::spawn(move || {
+        let mut prev = None;
+        loop {
+            let stamp = fs::metadata(&path).and_then(|m| m.modified()).ok();
+            if prev != Some(stamp) {
+                let result = fs::read_dir(&path)
+                    .map(|it| {
+                        let mut list: Vec<_> = it
+                            .flatten()
+                            .filter_map(|e| e.path().into_os_string().into_string().ok())
+                            .collect();
+                        list.sort_by_cached_key(|s| s.to_lowercase());
+                        list
+                    })
+                    .map_err(|e| e.to_string());
+                if tx.send(result).is_err() {
+                    break;
+                }
+                ctx.request_repaint();
+                prev = Some(stamp);
+            }
+            std::thread::sleep(Duration::from_millis(950));
+            if ctx
+                .data(|d| d.get_temp::<u64>(Id::new("scan")))
+                .unwrap_or_default()
+                != token
+            {
+                break;
+            }
+        }
+    });
+    Listing {
+        rx,
+        items: vec![],
+        status: "Reading folder…".into(),
+    }
+}
+#[derive(Default)]
+struct App {
+    sky: Sky,
+    hwnd: usize,
+    desktop: bool,
+    pass: bool,
+    settings: bool,
+    menu: Option<Pos2>,
+    edit: Option<(Option<usize>, Star)>,
+    open: Option<usize>,
+    listing: Option<Listing>,
+    wall: Option<(usize, TextureHandle)>,
+    drag: Option<(usize, bool, Pos2)>,
+    timer: Option<Instant>,
+    prev_down: bool,
+    click: Option<(Instant, i32, i32)>,
+    scan: u64,
+    icons: HashMap<String, Option<TextureHandle>>,
+    tx: Option<Sender<String>>,
+    ir: Option<Receiver<(String, Option<ColorImage>)>>,
+    dirty: bool,
+    error: String,
+    remove: Option<usize>,
+}
+impl Drop for App {
+    fn drop(&mut self) {
+        tray(self.hwnd, false);
+        if self.dirty {
+            self.save()
+        }
+    }
+}
+impl App {
+    fn save(&mut self) {
+        let write = || -> std::io::Result<()> {
+            fs::create_dir_all(data())?;
+            let t = data().join("sky.tmp");
+            fs::write(&t, serde_json::to_vec_pretty(&self.sky)?)?;
+            fs::rename(t, config())
+        };
+        if let Err(e) = write() {
+            self.error = e.to_string()
+        }
+        self.dirty = false;
+    }
+    fn close(&mut self, c: &Context) {
+        self.scan += 1;
+        c.data_mut(|d| d.insert_temp(Id::new("scan"), self.scan));
+        self.listing = None;
+        self.open = None;
+        self.menu = None;
+        self.remove = None;
+    }
+    fn act(&mut self, k: usize, p: Pos2, c: &Context, r: Rect) {
+        self.close(c);
+        self.settings = false;
+        self.edit = None;
+        match k {
+            1..=4 => {
+                let kind = [Kind::File, Kind::Folder, Kind::Command, Kind::Container][k - 1];
+                self.edit = Some((
+                    None,
+                    Star::new(
+                        kind,
+                        (p.x / r.width()).clamp(0.02, 0.98),
+                        (p.y / r.height()).clamp(0.02, 0.98),
+                    ),
+                ))
+            }
+            5 => self.settings = true,
+            6 => {
+                self.sky.lines = !self.sky.lines;
+                self.dirty = true
+            }
+            7 => self.mode(c, false),
+            8 => c.send_viewport_cmd(ViewportCommand::Close),
+            _ => {}
+        }
+    }
+    fn mode(&mut self, c: &Context, on: bool) {
+        self.close(c);
+        self.desktop = on;
+        monitor(on, c.clone());
+        self.settings = false;
+        self.drag = None;
+        let r = work();
+        let f = c.pixels_per_point();
+        for cmd in [
+            ViewportCommand::Decorations(!on),
+            ViewportCommand::OuterPosition(if on {
+                pos2(r.left as f32 / f, r.top as f32 / f)
+            } else {
+                pos2(60., 60.)
+            }),
+            ViewportCommand::InnerSize(if on {
+                vec2((r.right - r.left) as f32 / f, (r.bottom - r.top) as f32 / f)
+            } else {
+                vec2(1000., 600.)
+            }),
+            ViewportCommand::WindowLevel(if on {
+                WindowLevel::AlwaysOnBottom
+            } else {
+                WindowLevel::Normal
+            }),
+            ViewportCommand::MousePassthrough(false),
+        ] {
+            c.send_viewport_cmd(cmd)
+        }
+        self.pass = false;
+    }
+    fn activate(&mut self, i: usize, c: &Context) {
+        let same = self.open == Some(i);
+        self.close(c);
+        let s = &self.sky.stars[i];
+        match s.kind {
+            Kind::File | Kind::Command => launch(&s.path, &s.args, &s.cwd),
+            _ if !same => {
+                self.open = Some(i);
+                self.timer = Some(Instant::now());
+                if s.kind == Kind::Folder {
+                    self.listing = Some(listing(s.path.clone(), c.clone(), self.scan))
+                }
+            }
+            _ => {}
+        }
+    }
+    fn panel(&mut self, c: &Context, i: usize, r: Rect) {
+        let s = &self.sky.stars[i];
+        let mut status = "";
+        let list = if let Some(l) = &mut self.listing {
+            if let Ok(msg) = l.rx.try_recv() {
+                match msg {
+                    Ok(v) => {
+                        l.items = v;
+                        l.status.clear()
+                    }
+                    Err(e) => {
+                        l.status = e;
+                        l.items.clear()
+                    }
+                }
+            }
+            status = &l.status;
+            &l.items
+        } else {
+            &s.members
+        };
+        let mut new = None;
+        let mut remove = None;
+        let mut exit = false;
+        let t = (self.timer.unwrap().elapsed().as_secs_f32() / 0.15).min(1.);
+        if t < 1. {
+            c.request_repaint()
+        }
+        Area::new("glass".into())
+            .fixed_pos(r.min)
+            .default_size(r.size())
+            .constrain(false)
+            .order(Order::Middle)
+            .movable(false)
+            .show(c, |ui| {
+                ui.set_min_size(r.size());
+                ui.set_opacity(0.1 + 0.9 * t);
+                let p = ui.painter();
+                let bg =
+                    Color32::from_rgba_unmultiplied(16, 27, 41, (255. * self.sky.opacity) as u8);
+                for j in (1..=9).rev() {
+                    p.rect_filled(
+                        r.expand(j as f32).translate(vec2(0., 3.)),
+                        23,
+                        Color32::from_black_alpha(6),
+                    );
+                }
+                p.rect_filled(r, 20, bg);
+                // Soft internal reflections on the rounded glass rim.
+                for offset in 1..12 {
+                    p.rect_stroke(
+                        r.shrink(offset as f32),
+                        (20 - offset) as u8,
+                        Stroke::new(1., Color32::from_white_alpha((14 / (offset + 1)) as u8)),
+                        StrokeKind::Inside,
+                    );
+                }
+                let mut sheen = Mesh::default();
+                let top = r.left_top() + vec2(21., 3.);
+                let bottom = r.right_top() + vec2(-21., 59.);
+                for (pt, a) in [
+                    (top, 18),
+                    (pos2(bottom.x, top.y), 6),
+                    (bottom, 0),
+                    (pos2(top.x, bottom.y), 0),
+                ] {
+                    sheen.colored_vertex(pt, Color32::from_white_alpha(a));
+                }
+                sheen.add_triangle(0, 1, 2);
+                sheen.add_triangle(2, 3, 0);
+                p.add(sheen);
+                p.rect_stroke(
+                    r,
+                    20,
+                    Stroke::new(1., Color32::from_white_alpha(128)),
+                    StrokeKind::Inside,
+                );
+                p.rect_stroke(
+                    r.shrink(2.),
+                    19,
+                    Stroke::new(2., Color32::from_white_alpha(15)),
+                    StrokeKind::Inside,
+                );
+                p.line_segment(
+                    [r.left_top() + vec2(22., 1.), r.right_top() + vec2(-22., 1.)],
+                    Stroke::new(1., Color32::from_white_alpha(95)),
+                );
+                ui.scope_builder(UiBuilder::new().max_rect(r.shrink(16.)), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.add_sized(
+                            [r.width() - 235., 22.],
+                            Label::new(RichText::new(&s.name).size(17.).color(Color32::WHITE))
+                                .truncate()
+                                .selectable(false),
+                        );
+                        ui.label(RichText::new(list.len().to_string()).color(MINT));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            exit = ui.button("×").clicked();
+                            if s.kind == Kind::Container {
+                                if ui.button("+ Folder").clicked() {
+                                    new = pick(true)
+                                }
+                                if ui.button("+ File").clicked() {
+                                    new = pick(false)
+                                }
+                            } else if ui.button("Open folder").clicked() {
+                                launch(&s.path, "", "")
+                            }
+                        });
+                    });
+                    ui.add_space(7.);
+                    ui.separator();
+                    if !status.is_empty() {
+                        ui.label(status);
+                    } else if list.is_empty() {
+                        ui.label(if s.kind == Kind::Container {
+                            "Add references above. Originals stay in place."
+                        } else {
+                            "Empty folder"
+                        });
+                    }
+                    let cols = ((r.width() - 45.) / 86.).floor().max(1.) as usize;
+                    ScrollArea::vertical()
+                        .id_salt(("files", i))
+                        .max_height((r.height() - 80.).max(70.))
+                        .show_rows(ui, 78., list.len().div_ceil(cols), |ui, rows| {
+                            for row in rows {
+                                ui.horizontal(|ui| {
+                                    for (idx, path) in
+                                        list.iter().enumerate().skip(row * cols).take(cols)
+                                    {
+                                        let (tile, res) =
+                                            ui.allocate_exact_size(vec2(78., 78.), Sense::click());
+                                        if res.hovered() {
+                                            ui.painter().rect_filled(
+                                                tile,
+                                                9,
+                                                Color32::from_white_alpha(24),
+                                            );
+                                        }
+                                        let entry =
+                                            self.icons.entry(path.clone()).or_insert_with(|| {
+                                                let _ =
+                                                    self.tx.as_ref().unwrap().send(path.clone());
+                                                None
+                                            });
+                                        let center = tile.center() - vec2(0., 11.);
+                                        if let Some(tex) = entry {
+                                            ui.painter().image(
+                                                tex.id(),
+                                                Rect::from_center_size(center, Vec2::splat(32.)),
+                                                Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                                                Color32::WHITE,
+                                            );
+                                        } else {
+                                            ui.painter().circle_filled(center, 4., MINT);
+                                        }
+                                        let mut name = label(path);
+                                        if name.chars().count() > 11 {
+                                            name = format!(
+                                                "{}…",
+                                                name.chars().take(10).collect::<String>()
+                                            )
+                                        }
+                                        ui.painter()
+                                            .with_clip_rect(tile.intersect(ui.clip_rect()))
+                                            .text(
+                                                center + vec2(0., 26.),
+                                                Align2::CENTER_CENTER,
+                                                name,
+                                                FontId::proportional(12.),
+                                                Color32::WHITE,
+                                            );
+                                        if res.clicked() {
+                                            launch(path, "", "")
+                                        }
+                                        if res.secondary_clicked() {
+                                            if let Err(e) = native_menu(self.hwnd, path) {
+                                                notice(&e.to_string())
+                                            }
+                                        }
+                                        if s.kind == Kind::Container
+                                            && res.hovered()
+                                            && ui.input(|i| i.key_pressed(Key::Delete))
+                                        {
+                                            remove = Some(idx)
+                                        }
+                                        res.on_hover_text(path);
+                                    }
+                                });
+                            }
+                        });
+                });
+            });
+        if let Some(p) = new {
+            if !s.members.contains(&p) {
+                self.sky.stars[i].members.push(p);
+                self.dirty = true;
+            }
+        }
+        if let Some(j) = remove {
+            self.sky.stars[i].members.remove(j);
+            self.dirty = true;
+        }
+        if exit {
+            self.close(c)
+        }
+    }
+    fn dialogs(&mut self, c: &Context, r: Rect) {
+        if let Some(pos) = self.menu {
+            let mut action = 0;
+            Area::new("menu".into())
+                .order(Order::Foreground)
+                .fixed_pos(pos)
+                .show(c, |ui| {
+                    Frame::popup(ui.style()).show(ui, |ui| {
+                        ui.set_min_width(190.);
+                        for (i, name) in LABELS.iter().enumerate() {
+                            if ui.button(*name).clicked() {
+                                action = i + 1
+                            }
+                        }
+                        if ui.button("Cancel").clicked() {
+                            action = 9
+                        }
+                    });
+                });
+            if action != 0 {
+                self.act(action, pos, c, r)
+            }
+        }
+        if let Some((index, s)) = &mut self.edit {
+            let mut finish = false;
+            let mut cancel = false;
+            let mut delete = false;
+            Window::new(format!("{:?} star", s.kind))
+                .collapsible(false)
+                .resizable(false)
+                .anchor(Align2::CENTER_CENTER, Vec2::ZERO)
+                .show(c, |ui| {
+                    ui.set_width(385.);
+                    ui.label("Hover title");
+                    ui.add(TextEdit::singleline(&mut s.name).desired_width(f32::INFINITY));
+                    if s.kind != Kind::Container {
+                        ui.label(if s.kind == Kind::Command {
+                            "Program or script"
+                        } else {
+                            "Target"
+                        });
+                        ui.horizontal(|ui| {
+                            ui.add(TextEdit::singleline(&mut s.path).desired_width(294.));
+                            if ui.button("Browse…").clicked() {
+                                if let Some(p) = pick(s.kind == Kind::Folder) {
+                                    if s.name.is_empty() {
+                                        s.name = label(&p)
+                                    }
+                                    s.path = p
+                                }
+                            }
+                        });
+                        if s.kind == Kind::Command {
+                            ui.label("Arguments");
+                            ui.text_edit_singleline(&mut s.args);
+                            ui.label("Working directory (optional)");
+                            ui.text_edit_singleline(&mut s.cwd);
+                        }
+                    } else {
+                        ui.label("Click the star to add file and folder references.");
+                    }
+                    ui.separator();
+                    ui.horizontal(|ui| {
+                        finish = ui
+                            .add_enabled(
+                                !s.name.trim().is_empty()
+                                    && (s.kind == Kind::Container || !s.path.trim().is_empty()),
+                                Button::new("Save star"),
+                            )
+                            .clicked();
+                        cancel = ui.button("Cancel").clicked();
+                        if let Some(i) = index {
+                            if ui
+                                .button(if self.remove == Some(*i) {
+                                    "Confirm removal"
+                                } else {
+                                    "Remove star"
+                                })
+                                .clicked()
+                            {
+                                if self.remove == Some(*i) {
+                                    delete = true
+                                } else {
+                                    self.remove = Some(*i)
+                                }
+                            }
+                        }
+                    });
+                });
+            if finish {
+                if let Some(i) = *index {
+                    self.sky.stars[i] = s.clone()
+                } else {
+                    self.sky.stars.push(s.clone())
+                }
+                self.dirty = true
+            }
+            if delete {
+                self.sky.remove(index.unwrap());
+                self.dirty = true
+            }
+            if finish || cancel || delete {
+                self.edit = None;
+                self.remove = None
+            }
+        }
+        if self.settings {
+            let mut mode = None;
+            let mut done = false;
+            let mut action = None;
+            Window::new("Constellation Desktop").collapsible(false).resizable(false).anchor(Align2::CENTER_CENTER,Vec2::ZERO).show(c,|ui|{
+ ui.set_width(416.);
+ ScrollArea::vertical().max_height((r.height()-85.).max(250.)).show(ui,|ui|{
+ ui.label(RichText::new("CREATE STAR").color(MINT));ui.horizontal(|ui|{for(i,k)in ["File","Folder","Command","Container"].iter().enumerate(){if ui.button(*k).clicked(){action=Some(i+1)}}});
+ ui.separator();ui.horizontal(|ui|{ui.checkbox(&mut self.sky.lines,"Show lines");ui.checkbox(&mut self.sky.pulse,"Pulse");ui.checkbox(&mut self.sky.twinkle,"Twinkle");});
+ ui.add(Slider::new(&mut self.sky.size,0.6..=2.5).text("Star scale"));
+ ui.add(Slider::new(&mut self.sky.intensity,0.0..=0.65).text("Twinkle depth"));
+ ui.add(Slider::new(&mut self.sky.speed,0.2..=3.).text("Animation speed"));
+ ui.separator();ui.checkbox(&mut self.sky.left,"Prefer opening to the left");
+ ui.add(Slider::new(&mut self.sky.width,380.0..=900.).text("Panel width"));
+ ui.add(Slider::new(&mut self.sky.height,190.0..=630.).text("Panel height"));
+ ui.add(Slider::new(&mut self.sky.opacity,0.35..=1.).text("Glass opacity"));
+ ui.separator();ui.label(RichText::new("WALLPAPER").color(MINT));
+ ui.horizontal(|ui|{for(i,name)in PAPER.iter().enumerate(){ui.selectable_value(&mut self.sky.wallpaper,i,*name);}});
+ if ui.button("Apply selection to Windows wallpaper").clicked(){apply_wallpaper(&background(self.sky.wallpaper))}
+ ui.separator();
+ ui.horizontal(|ui|{
+ for (install,title) in [(true,"Add Windows desktop menu"),(false,"Remove menu")]{if ui.button(title).clicked(){if let Err(e)=integrate(install){notice(&e.to_string())}}}
+ });
+ ui.label("Right-drag between stars to link or unlink. Right-click a star to edit. Double-click empty sky to toggle lines.");
+ ui.label("Desktop mode uses the current Windows wallpaper. Use the tray icon to return here.");
+ });
+ ui.separator();ui.horizontal(|ui|{if ui.button(if self.desktop{"Return to preview"}else{"Try desktop layer"}).clicked(){mode=Some(!self.desktop)}
+ done=ui.button("Done").clicked();if ui.button("Quit").clicked(){c.send_viewport_cmd(ViewportCommand::Close)}});
+ });
+            if c.input(|i| i.pointer.any_released()) {
+                self.dirty = true
+            }
+            if done {
+                self.settings = false;
+                self.dirty = true
+            }
+            if let Some(on) = mode {
+                self.mode(c, on)
+            }
+            if let Some(k) = action {
+                self.act(
+                    k,
+                    r.center() + vec2(0., (self.sky.stars.len() % 6) as f32 * 30. - 80.),
+                    c,
+                    r,
+                )
+            }
+        }
+    }
+}
+fn shine(p: &Painter, at: Pos2, size: f32, b: f32, tint: Color32) {
+    for (r, a) in [
+        (4.8, 0.025),
+        (3.2, 0.05),
+        (2., 0.16),
+        (1.3, 0.33),
+        (0.85, 0.93),
+    ] {
+        p.circle_filled(at, r * size, tint.gamma_multiply((b * a).min(1.)));
+    }
+    p.circle_filled(at, size * 0.49, Color32::WHITE.gamma_multiply(b.min(1.)));
+}
+#[cfg(windows)]
+impl eframe::App for App {
+    fn clear_color(&self, _: &Visuals) -> [f32; 4] {
+        [0.; 4]
+    }
+    fn update(&mut self, c: &Context, _: &mut eframe::Frame) {
+        self.draw(c)
+    }
+}
+impl App {
+    fn draw(&mut self, c: &Context) {
+        let r = c.screen_rect();
+        let w = r.width();
+        let h = r.height();
+        let (m, l, rt, up, rup, esc, dbl, tm, held) = c.input(|i| {
+            (
+                i.pointer.hover_pos().unwrap_or(pos2(-500., -500.)),
+                i.pointer.primary_pressed(),
+                i.pointer.secondary_pressed(),
+                i.pointer.primary_released(),
+                i.pointer.secondary_released(),
+                i.key_pressed(Key::Escape),
+                i.pointer.button_double_clicked(PointerButton::Primary),
+                i.time as f32,
+                i.pointer.any_down(),
+            )
+        });
+        let cmd = ACTION.swap(0, Ordering::AcqRel);
+        if cmd != 0 {
+            let pos = if self.desktop {
+                let (x, y, ..) = cursor();
+                let wr = work();
+                pos2((x - wr.left) as f32, (y - wr.top) as f32) / c.pixels_per_point()
+            } else {
+                m
+            };
+            self.act(cmd, if r.contains(pos) { pos } else { r.center() }, c, r)
+        }
+        if esc {
+            if self.open.is_some() || self.menu.is_some() || self.settings || self.edit.is_some() {
+                self.close(c);
+                self.edit = None;
+                self.settings = false
+            } else if self.desktop {
+                self.mode(c, false)
+            } else {
+                self.settings = true
+            }
+        }
+        if c.input(|i| i.key_pressed(Key::F10)) {
+            self.settings = true
+        }
+        while let Ok((path, im)) = self.ir.as_ref().unwrap().try_recv() {
+            if let Some(img) = im {
+                self.icons
+                    .insert(path, Some(c.load_texture("icon", img, Default::default())));
+            }
+        }
+        let p = c.layer_painter(LayerId::background());
+        if !self.desktop {
+            p.rect_filled(r, 0, Color32::BLACK);
+            if self.wall.as_ref().map(|x| x.0) != Some(self.sky.wallpaper) {
+                if let Ok(img) = image::open(background(self.sky.wallpaper)) {
+                    let im = img.to_rgba8();
+                    self.wall = Some((
+                        self.sky.wallpaper,
+                        c.load_texture(
+                            "wallpaper",
+                            ColorImage::from_rgba_unmultiplied(
+                                [im.width() as _, im.height() as _],
+                                &im,
+                            ),
+                            Default::default(),
+                        ),
+                    ))
+                } else {
+                    self.error =
+                        "Wallpaper missing. Keep the wallpapers folder beside the executable."
+                            .into()
+                }
+            }
+            if let Some((_, t)) = &self.wall {
+                p.image(
+                    t.id(),
+                    r,
+                    Rect::from_min_max(Pos2::ZERO, pos2(1., 1.)),
+                    Color32::WHITE,
+                );
+            }
+        } else {
+            self.wall = None
+        }
+        let points: Vec<_> = self
+            .sky
+            .stars
+            .iter()
+            .map(|s| pos2(s.x * w, s.y * h))
+            .collect();
+        let hit = |at: Pos2| {
+            points
+                .iter()
+                .enumerate()
+                .filter(|(_, pt)| pt.distance(at) < 13.)
+                .min_by(|(_, a), (_, b)| a.distance(at).total_cmp(&b.distance(at)))
+                .map(|(i, _)| i)
+        };
+        let panel = self.open.map(|i| {
+            let a = points[i];
+            let pw = self.sky.width.min(w - 16.);
+            let ph = self.sky.height.min(h - 16.);
+            let (x, y) = place(a.x, a.y, pw, ph, w, h, self.sky.left);
+            Rect::from_min_size(pos2(x, y), vec2(pw, ph))
+        });
+        let modal = self.settings || self.edit.is_some() || self.menu.is_some();
+        let over = |at| panel.is_some_and(|b| b.contains(at));
+        if self.desktop {
+            let (x, y, desk, down) = cursor();
+            let wr = work();
+            let raw = pos2((x - wr.left) as f32, (y - wr.top) as f32) / c.pixels_per_point();
+            let pass = !modal && !held && self.drag.is_none() && hit(raw).is_none() && !over(raw);
+            if pass != self.pass {
+                self.pass = pass;
+                c.send_viewport_cmd(ViewportCommand::MousePassthrough(pass))
+            }
+            if pass && down && !self.prev_down {
+                self.close(c);
+                if desk && r.contains(raw) {
+                    if self.click.is_some_and(|(t, a, b)| {
+                        t.elapsed().as_millis() <= double_time() as u128
+                            && (a - x).abs() < 5
+                            && (b - y).abs() < 5
+                    }) {
+                        self.sky.lines = !self.sky.lines;
+                        self.dirty = true;
+                        self.click = None
+                    } else {
+                        self.click = Some((Instant::now(), x, y))
+                    }
+                }
+            }
+            self.prev_down = down;
+        }
+        if self.sky.lines {
+            let bright = if self.sky.pulse {
+                73. + (tm * self.sky.speed * 1.7).sin() * 46.
+            } else {
+                82.
+            };
+            for &(a, b) in &self.sky.links {
+                p.line_segment(
+                    [points[a], points[b]],
+                    Stroke::new(0.9, Color32::from_white_alpha(bright as u8)),
+                );
+            }
+        }
+        let active = hit(m).filter(|_| !modal && !self.pass && !over(m));
+        for (i, &at) in points.iter().enumerate() {
+            let seed = i as f32 * 37.113 + 0.45;
+            let t = tm * self.sky.speed;
+            let value = if self.sky.twinkle {
+                1. + self.sky.intensity
+                    * ((t * (1.4 + seed.cos()) + seed).sin() * 0.7
+                        + (t * 3.1 + seed * 4.).sin() * 0.3)
+            } else {
+                1.
+            };
+            let zoom = c.animate_bool_with_time(Id::new(("hover", i)), active == Some(i), 0.115);
+            if zoom > 0. {
+                p.circle_filled(at, 20. * zoom, Color32::from_black_alpha(142));
+                p.circle_stroke(
+                    at,
+                    20. * zoom,
+                    Stroke::new(0.8, Color32::from_white_alpha((65. * zoom) as u8)),
+                );
+            }
+            let tint = [
+                Color32::WHITE,
+                Color32::from_rgb(215, 232, 255),
+                Color32::from_rgb(255, 237, 215),
+            ][i % 3];
+            shine(
+                &p,
+                at,
+                (2.1 + seed.sin() * 0.49) * self.sky.size * (1. + 0.45 * zoom),
+                value,
+                tint,
+            );
+        }
+        if !self.desktop && points.is_empty() && !modal {
+            p.text(
+                r.center() - vec2(0., 14.),
+                Align2::CENTER_CENTER,
+                "Your sky is empty",
+                FontId::proportional(23.),
+                Color32::WHITE,
+            );
+            p.text(
+                r.center() + vec2(0., 20.),
+                Align2::CENTER_CENTER,
+                "Right-click to create a star     ·     F10 for settings",
+                FontId::proportional(15.),
+                Color32::LIGHT_GRAY,
+            );
+        }
+        if !self.error.is_empty() {
+            p.text(
+                pos2(14., 14.),
+                Align2::LEFT_TOP,
+                &self.error,
+                FontId::proportional(14.),
+                Color32::LIGHT_RED,
+            );
+        }
+        if !modal {
+            if let Some(i) = active {
+                c.set_cursor_icon(CursorIcon::PointingHand);
+                let a = points[i];
+                let gal = p.layout_no_wrap(
+                    self.sky.stars[i].name.clone(),
+                    FontId::proportional(14.),
+                    Color32::WHITE,
+                );
+                let b = Rect::from_center_size(
+                    pos2(
+                        a.x.clamp(
+                            (gal.size().x / 2. + 9.).min(w / 2.),
+                            (w - gal.size().x / 2. - 9.).max(w / 2.),
+                        ),
+                        a.y + if a.y < 60. { 39. } else { -39. },
+                    ),
+                    gal.size(),
+                );
+                p.rect_filled(b.expand2(vec2(8., 4.)), 9, Color32::from_black_alpha(189));
+                p.galley(b.min, gal, Color32::WHITE);
+                if l || rt {
+                    self.drag = Some((i, rt, m))
+                }
+            } else if !over(m) {
+                if l || rt {
+                    self.close(c)
+                }
+                if rt {
+                    self.menu = Some(m)
+                }
+                if dbl && !self.desktop {
+                    self.sky.lines = !self.sky.lines;
+                    self.dirty = true
+                }
+            }
+            if let Some((i, right, from)) = self.drag {
+                let moved = from.distance(m) > 5.;
+                if right && moved {
+                    p.line_segment([points[i], m], Stroke::new(1., Color32::WHITE));
+                }
+                if !right && moved && r.contains(m) {
+                    self.sky.stars[i].x = (m.x / w).clamp(0.01, 0.99);
+                    self.sky.stars[i].y = (m.y / h).clamp(0.02, 0.98);
+                }
+                if (if right { rup } else { up }) || !held {
+                    self.drag = None;
+                    if right && moved {
+                        if let Some(j) = active {
+                            self.sky.connect(i, j);
+                            self.dirty = true
+                        }
+                    } else if right {
+                        self.close(c);
+                        self.edit = Some((Some(i), self.sky.stars[i].clone()))
+                    } else if moved {
+                        self.dirty = true
+                    } else {
+                        self.activate(i, c)
+                    }
+                }
+            }
+        }
+        if let (Some(i), Some(b)) = (self.open, panel) {
+            self.panel(c, i, b)
+        }
+        self.dialogs(c, r);
+        if self.dirty && !held {
+            self.save()
+        }
+        let ms = if (self.sky.twinkle || self.sky.pulse && self.sky.lines) && !points.is_empty() {
+            33
+        } else {
+            250
+        };
+        c.request_repaint_after(Duration::from_millis(ms));
+    }
+}
+
+#[cfg(all(test, not(windows)))]
+mod tests {
+    use super::*;
+    #[test]
+    fn pointer_sequence() {
+        let ctx = Context::default();
+        let mut app = App::default();
+        app.ir = Some(mpsc::channel().1);
+        app.tx = Some(mpsc::channel().0);
+        let mut a = Star::new(Kind::Container, 0.9, 0.5);
+        a.name = "AI".into();
+        a.members.push("example.txt".into());
+        app.sky.stars.push(a);
+        app.sky.stars.push(Star::new(Kind::Container, 0.1, 0.5));
+        let frame = |app: &mut App, x: f32, pressed: bool, button: PointerButton| {
+            let pos = pos2(x, 400.);
+            let input = RawInput {
+                screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 800.))),
+                events: vec![
+                    Event::PointerMoved(pos),
+                    Event::PointerButton {
+                        pos,
+                        button,
+                        pressed,
+                        modifiers: Modifiers::default(),
+                    },
+                ],
+                ..Default::default()
+            };
+            let out = ctx.run(input, |c| app.draw(c));
+            assert!(!out.shapes.is_empty());
+        };
+        use PointerButton::*;
+        frame(&mut app, 1080., true, Primary);
+        frame(&mut app, 1080., false, Primary);
+        assert_eq!(app.open, Some(0));
+        frame(&mut app, 900., true, Primary);
+        frame(&mut app, 900., false, Primary);
+        assert_eq!(app.open, Some(0));
+        frame(&mut app, 450., true, Primary);
+        frame(&mut app, 450., false, Primary);
+        assert_eq!(app.open, None);
+        frame(&mut app, 120., true, Secondary);
+        frame(&mut app, 1080., false, Secondary);
+        assert_eq!(app.sky.links, [(0, 1)]);
+        frame(&mut app, 450., true, Secondary);
+        frame(&mut app, 450., false, Secondary);
+        assert!(app.menu.is_some());
+        assert_eq!(app.sky.stars.len(), 2);
+        let _ = fs::remove_file(config());
+    }
+}
