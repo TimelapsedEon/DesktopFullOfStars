@@ -112,6 +112,12 @@ pub fn cursor() -> (i32, i32, bool, bool) {
 pub static ACTION: AtomicUsize = AtomicUsize::new(0);
 const TRAY: u32 = WM_APP + 110;
 const REQUEST: u32 = WM_APP + 111;
+// A stationary pointer can enter click-through mode without a new WM_MOUSEMOVE.
+// Keep the window-local coordinates and modifier state from the button event.
+static RIGHT: std::sync::Mutex<Option<(i16, i16, u8)>> = std::sync::Mutex::new(None);
+pub fn right_press() -> Option<(i16, i16, u8)> {
+    RIGHT.lock().ok()?.take()
+}
 unsafe extern "system" fn callback(
     w: HWND,
     msg: u32,
@@ -132,6 +138,11 @@ unsafe extern "system" fn callback(
             if pos.hwndInsertAfter == HWND_TOP {
                 pos.flags |= SWP_NOZORDER;
             }
+        }
+    }
+    if msg == WM_RBUTTONDOWN && w as usize == LAYER.load(Ordering::Acquire) {
+        if let Ok(mut press) = RIGHT.lock() {
+            *press = Some((b as i16, (b >> 16) as i16, modifiers()));
         }
     }
     if msg == REQUEST {
@@ -186,79 +197,40 @@ pub fn tray(hwnd: usize, add: bool) {
 }
 pub fn start() -> bool {
     unsafe {
-        let k = std::env::args()
-            .nth(1)
-            .and_then(|s| s.strip_prefix("--menu=")?.parse::<usize>().ok())
-            .unwrap_or(0);
         let h = FindWindowW(nil(), wide(TITLE).as_ptr());
         if !h.is_null() {
-            PostMessageW(h, REQUEST, if k == 0 { 5 } else { k }, 0);
+            PostMessageW(h, REQUEST, 5, 0);
             ShowWindow(h, SW_RESTORE);
             SetForegroundWindow(h);
             return false;
         }
-        ACTION.store(k, Ordering::Release);
+
         true
     }
 }
-pub fn integrate(add: bool) -> std::io::Result<()> {
+// Only remove the menu created by 0.2.x. Do not touch other Explorer verbs.
+pub fn cleanup_old_menu() -> std::io::Result<()> {
     use windows_sys::Win32::System::Registry::*;
-    const KEY: &str = r"Software\Classes\DesktopBackground\shell\DesktopFullOfStars";
-    fn result(code: u32) -> std::io::Result<()> {
-        if code == ERROR_SUCCESS {
-            Ok(())
-        } else {
-            Err(std::io::Error::from_raw_os_error(code as i32))
+    let key = r"Software\Classes\DesktopBackground\shell\DesktopFullOfStars";
+    unsafe {
+        match RegDeleteTreeW(HKEY_CURRENT_USER, wide(key).as_ptr()) {
+            ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => Ok(()),
+            ERROR_SUCCESS => {
+                SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, nil(), nil());
+                Ok(())
+            }
+            code => Err(std::io::Error::from_raw_os_error(code as i32)),
         }
     }
-    fn set(path: &str, name: &str, value: &str) -> std::io::Result<()> {
-        let bytes = wide(value);
-        unsafe {
-            let mut handle = nil();
-            result(RegCreateKeyExW(
-                HKEY_CURRENT_USER,
-                wide(path).as_ptr(),
-                0,
-                nil(),
-                REG_OPTION_NON_VOLATILE,
-                KEY_SET_VALUE,
-                nil(),
-                &mut handle,
-                nil(),
-            ))?;
-            let code = RegSetValueExW(
-                handle,
-                wide(name).as_ptr(),
-                0,
-                REG_SZ,
-                bytes.as_ptr().cast(),
-                (bytes.len() * 2) as u32,
-            );
-            RegCloseKey(handle);
-            result(code)
-        }
+}
+pub fn modifiers() -> u8 {
+    unsafe {
+        let down = |vk: u16| u8::from(GetAsyncKeyState(vk as i32) < 0);
+        down(VK_MENU)
+            | down(VK_CONTROL) << 1
+            | down(VK_SHIFT) << 2
+            | (down(VK_LWIN) | down(VK_RWIN)) << 3
     }
-    if add {
-        let exe = std::env::current_exe()?;
-        set(KEY, "MUIVerb", "Constellation Desktop")?;
-        set(KEY, "SubCommands", "")?;
-        for (idx, label) in LABELS.iter().enumerate() {
-            let sub = format!(r"{KEY}\shell\{idx}");
-            set(&sub, "", label)?;
-            set(
-                &format!(r"{sub}\command"),
-                "",
-                &format!(r#""{}" --menu={}"#, exe.display(), idx + 1),
-            )?;
-        }
-    } else {
-        let code = unsafe { RegDeleteTreeW(HKEY_CURRENT_USER, wide(KEY).as_ptr()) };
-        if code != ERROR_FILE_NOT_FOUND {
-            result(code)?
-        }
-    }
-    unsafe { SHChangeNotify(SHCNE_ASSOCCHANGED as i32, SHCNF_IDLIST, nil(), nil()) }
-    Ok(())
 }
 pub fn native_menu(hwnd: usize, path: &str) -> windows::core::Result<()> {
     unsafe {
@@ -366,17 +338,15 @@ pub fn monitor(on: bool, ctx: eframe::egui::Context) {
     if on {
         std::thread::spawn(move || {
             let mut last = cursor();
-            let mut right = false;
+            let mut previous = 0;
             while GENERATION.load(Ordering::Relaxed) == id {
                 std::thread::sleep(std::time::Duration::from_millis(14));
                 let now = cursor();
-                let pressed = unsafe { GetAsyncKeyState(VK_RBUTTON as i32) < 0 };
-                if pressed && !right {
-                    if let Ok(mut origin) = ORIGIN.lock() {
-                        *origin = now.2.then(|| (std::time::Instant::now(), now.0, now.1));
-                    }
+                let keys = modifiers();
+                if keys != previous {
+                    ctx.request_repaint();
+                    previous = keys;
                 }
-                right = pressed;
                 if now != last && (now.2 || last.2 || now.3 != last.3) {
                     ctx.request_repaint();
                 }
@@ -407,12 +377,6 @@ pub fn tool_window(hwnd: usize) {
             SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE,
         );
     }
-}
-static ORIGIN: std::sync::Mutex<Option<(std::time::Instant, i32, i32)>> =
-    std::sync::Mutex::new(None);
-pub fn menu_origin() -> Option<(i32, i32)> {
-    let (time, x, y) = ORIGIN.lock().ok()?.take()?;
-    (time.elapsed().as_secs() < 30).then_some((x, y))
 }
 pub fn client_cursor(hwnd: usize) -> (i32, i32) {
     unsafe {

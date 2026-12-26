@@ -1,3 +1,31 @@
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub enum Shortcut {
+    Alt,
+    Ctrl,
+    Shift,
+    AltShift,
+    Off,
+}
+impl Shortcut {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Alt => "Alt",
+            Self::Ctrl => "Ctrl",
+            Self::Shift => "Shift",
+            Self::AltShift => "Alt + Shift",
+            Self::Off => "Disabled",
+        }
+    }
+    pub fn matches(self, mask: u8) -> bool {
+        match self {
+            Self::Alt => mask == 1,
+            Self::Ctrl => mask == 2,
+            Self::Shift => mask == 4,
+            Self::AltShift => mask == 5,
+            Self::Off => false,
+        }
+    }
+}
 use serde::{Deserialize, Serialize};
 #[derive(Clone, Copy, Serialize, Deserialize, Debug, PartialEq)]
 pub enum Kind {
@@ -73,7 +101,11 @@ pub struct Sky {
     pub intensity: f32,
     pub speed: f32,
     pub opacity: f32,
-    pub menu_disabled: bool,
+    pub shortcut: Shortcut,
+    pub radius: u8,
+    pub header_font: String,
+    pub header_size: f32,
+    pub hover_header: bool,
     pub size: f32,
 }
 impl Default for Sky {
@@ -88,8 +120,12 @@ impl Default for Sky {
             wallpaper: 1,
             intensity: 0.22,
             speed: 1.,
-            opacity: 0.88,
-            menu_disabled: false,
+            opacity: 0.48,
+            shortcut: Shortcut::Alt,
+            radius: 5,
+            header_font: "Segoe UI".into(),
+            header_size: 15.,
+            hover_header: true,
             size: 1.,
         }
     }

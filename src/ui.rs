@@ -17,6 +17,43 @@ use std::{
 };
 const PAPER: [&str; 3] = ["Black", "Observer", "Campsite"];
 const MINT: Color32 = Color32::from_rgb(139, 239, 215);
+fn fonts(c: &Context) -> Vec<String> {
+    let mut list = vec!["Default".to_owned(), "Monospace".to_owned()];
+    let mut defs = FontDefinitions::default();
+    if let Some(root) = std::env::var_os("WINDIR") {
+        for (name, file) in [
+            ("Segoe UI", "segoeui.ttf"),
+            ("Arial", "arial.ttf"),
+            ("Calibri", "calibri.ttf"),
+            ("Verdana", "verdana.ttf"),
+            ("Consolas", "consola.ttf"),
+            ("Georgia", "georgia.ttf"),
+            ("Tahoma", "tahoma.ttf"),
+            ("Trebuchet MS", "trebuc.ttf"),
+            ("Times New Roman", "times.ttf"),
+        ] {
+            if let Ok(data) = fs::read(PathBuf::from(&root).join("Fonts").join(file)) {
+                let mut stack = defs.families[&FontFamily::Proportional].clone();
+                defs.font_data
+                    .insert(name.into(), FontData::from_owned(data).into());
+                stack.insert(0, name.to_owned());
+                defs.families.insert(FontFamily::Name(name.into()), stack);
+                list.push(name.to_owned());
+            }
+        }
+    }
+    c.set_fonts(defs);
+    list
+}
+fn title_font(name: &str, available: &[String], size: f32) -> FontId {
+    let family = match name {
+        "Monospace" => FontFamily::Monospace,
+        "Default" => FontFamily::Proportional,
+        other if available.iter().any(|s| s == other) => FontFamily::Name(other.into()),
+        _ => FontFamily::Proportional,
+    };
+    FontId::new(size, family)
+}
 fn label(s: &str) -> String {
     Path::new(s)
         .file_name()
@@ -92,15 +129,12 @@ pub fn run() -> eframe::Result {
             tray(hwnd, true);
             let mut app = App::default();
             app.sky = sky;
+            app.fonts = fonts(&cc.egui_ctx);
             app.boot_desktop = desktop;
             if desktop {
                 tool_window(hwnd);
-                if !app.sky.menu_disabled {
-                    std::thread::spawn(|| {
-                        if let Err(e) = integrate(true) {
-                            notice(&format!("Desktop menu unavailable: {e}. Right-click the tray icon to create stars."))
-                        }
-                    });
+                if let Err(e) = cleanup_old_menu() {
+                    notice(&format!("Could not remove the old Explorer submenu: {e}"))
                 }
             }
             app.hwnd = hwnd;
@@ -158,6 +192,7 @@ fn listing(path: String, ctx: Context, token: u64) -> Listing {
 struct App {
     sky: Sky,
     hwnd: usize,
+    fonts: Vec<String>,
     desktop: bool,
     boot_desktop: bool,
     resize: Option<(usize, Pos2, Rect, bool)>,
@@ -313,7 +348,7 @@ impl App {
         if t < 1. {
             c.request_repaint()
         }
-        Area::new("glass".into())
+        Area::new("panel".into())
             .fixed_pos(r.min)
             .default_size(r.size())
             .constrain(false)
@@ -322,76 +357,65 @@ impl App {
             .show(c, |ui| {
                 ui.set_min_size(r.size());
                 ui.set_opacity(0.1 + 0.9 * t);
-                let p = ui.painter();
-                let bg =
-                    Color32::from_rgba_unmultiplied(16, 27, 41, (255. * self.sky.opacity) as u8);
-                for j in (1..=9).rev() {
+                let p = ui.painter().clone();
+                let radius = self.sky.radius.min(24);
+                let fill =
+                    Color32::from_rgba_unmultiplied(12, 32, 47, (self.sky.opacity * 255.) as u8);
+                p.rect_filled(r, radius, fill);
+                let height = self.sky.header_size + 15.;
+                let strip = Rect::from_min_size(r.min, vec2(r.width(), height));
+                let show = !self.sky.hover_header
+                    || c.input(|input| input.pointer.hover_pos().is_some_and(|pt| r.contains(pt)));
+                let alpha = c.animate_bool_with_time(Id::new(("header", i)), show, 0.12);
+                let x =
+                    Rect::from_min_size(strip.right_top() - vec2(height, 0.), Vec2::splat(height));
+                if alpha > 0. {
+                    let corners = CornerRadius {
+                        nw: radius,
+                        ne: radius,
+                        sw: 0,
+                        se: 0,
+                    };
                     p.rect_filled(
-                        r.expand(j as f32).translate(vec2(0., 3.)),
-                        23,
-                        Color32::from_black_alpha(6),
+                        strip,
+                        corners,
+                        Color32::from_black_alpha((94. * alpha) as u8),
                     );
-                }
-                p.rect_filled(r, 20, bg);
-                // Soft internal reflections on the rounded glass rim.
-                for offset in 1..12 {
-                    p.rect_stroke(
-                        r.shrink(offset as f32),
-                        (20 - offset) as u8,
-                        Stroke::new(1., Color32::from_white_alpha((14 / (offset + 1)) as u8)),
-                        StrokeKind::Inside,
+                    let color = Color32::from_white_alpha((255. * alpha) as u8);
+                    let title = Rect::from_min_max(strip.min + vec2(12., 0.), x.left_bottom());
+                    let font = title_font(&self.sky.header_font, &self.fonts, self.sky.header_size);
+                    p.with_clip_rect(title).text(
+                        title.left_center(),
+                        Align2::LEFT_CENTER,
+                        &s.name,
+                        font,
+                        color,
                     );
+                    if s.kind == Kind::Folder
+                        && ui
+                            .interact(title, Id::new(("folder-title", i)), Sense::click())
+                            .on_hover_text("Open in Explorer")
+                            .double_clicked()
+                    {
+                        launch(&s.path, "", "")
+                    }
+                    let close = ui
+                        .interact(x, Id::new(("dismiss", i)), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    let ink = if close.hovered() {
+                        Color32::WHITE
+                    } else {
+                        color
+                    };
+                    for sign in [-1., 1.] {
+                        let d = vec2(4., 4. * sign);
+                        p.line_segment([x.center() - d, x.center() + d], Stroke::new(1.4, ink));
+                    }
+                    exit = close.clicked();
                 }
-                let mut sheen = Mesh::default();
-                let top = r.left_top() + vec2(21., 3.);
-                let bottom = r.right_top() + vec2(-21., 59.);
-                for (pt, a) in [
-                    (top, 18),
-                    (pos2(bottom.x, top.y), 6),
-                    (bottom, 0),
-                    (pos2(top.x, bottom.y), 0),
-                ] {
-                    sheen.colored_vertex(pt, Color32::from_white_alpha(a));
-                }
-                sheen.add_triangle(0, 1, 2);
-                sheen.add_triangle(2, 3, 0);
-                p.add(sheen);
-                p.rect_stroke(
-                    r,
-                    20,
-                    Stroke::new(1., Color32::from_white_alpha(128)),
-                    StrokeKind::Inside,
-                );
-                p.rect_stroke(
-                    r.shrink(2.),
-                    19,
-                    Stroke::new(2., Color32::from_white_alpha(15)),
-                    StrokeKind::Inside,
-                );
-                p.line_segment(
-                    [r.left_top() + vec2(22., 1.), r.right_top() + vec2(-22., 1.)],
-                    Stroke::new(1., Color32::from_white_alpha(95)),
-                );
-                ui.scope_builder(UiBuilder::new().max_rect(r.shrink(16.)), |ui| {
-                    ui.horizontal(|ui| {
-                        ui.add_sized(
-                            [
-                                r.width() - if s.kind == Kind::Container { 78. } else { 170. },
-                                22.,
-                            ],
-                            Label::new(RichText::new(&s.name).size(17.).color(Color32::WHITE))
-                                .truncate()
-                                .selectable(false),
-                        );
-                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            exit = ui.button("×").clicked();
-                            if s.kind == Kind::Folder && ui.button("Open folder").clicked() {
-                                launch(&s.path, "", "")
-                            }
-                        });
-                    });
-                    ui.add_space(7.);
-                    ui.separator();
+                let contents =
+                    Rect::from_min_max(r.min + vec2(16., height + 9.), r.max - vec2(16., 14.));
+                ui.scope_builder(UiBuilder::new().max_rect(contents), |ui| {
                     if !status.is_empty() {
                         ui.label(status);
                     } else if list.is_empty() {
@@ -546,7 +570,12 @@ impl App {
         }
         if b.contains(at) && self.sky.stars[i].kind == Kind::Container {
             if c.input(|input| !input.raw.hovered_files.is_empty()) {
-                p.rect_stroke(b.shrink(3.), 18, Stroke::new(2., MINT), StrokeKind::Inside);
+                p.rect_stroke(
+                    b.shrink(3.),
+                    self.sky.radius,
+                    Stroke::new(2., MINT),
+                    StrokeKind::Inside,
+                );
             }
             let files = c.input(|input| {
                 input
@@ -565,13 +594,14 @@ impl App {
     fn dialogs(&mut self, c: &Context, r: Rect) {
         if let Some(pos) = self.menu {
             let mut action = 0;
-            Area::new("menu".into())
+            let picker = Area::new("menu".into())
                 .order(Order::Foreground)
                 .fixed_pos(pos)
+                .movable(false)
                 .show(c, |ui| {
                     Frame::popup(ui.style()).show(ui, |ui| {
                         ui.set_min_width(190.);
-                        for (i, name) in LABELS.iter().enumerate() {
+                        for (i, name) in LABELS.iter().take(4).enumerate() {
                             if ui.button(*name).clicked() {
                                 action = i + 1
                             }
@@ -581,6 +611,9 @@ impl App {
                         }
                     });
                 });
+            if picker.response.clicked_elsewhere() && !c.input(|i| i.pointer.secondary_released()) {
+                action = 9;
+            }
             if action != 0 {
                 self.act(action, pos, c, r)
             }
@@ -680,13 +713,19 @@ impl App {
  ui.add(Slider::new(&mut self.sky.intensity,0.0..=0.65).text("Twinkle depth"));
  ui.add(Slider::new(&mut self.sky.speed,0.2..=3.).text("Animation speed"));
  ui.separator();ui.checkbox(&mut self.sky.left,"Prefer opening to the left");
- ui.add(Slider::new(&mut self.sky.opacity,0.35..=1.).text("Glass opacity"));
+ ui.add(Slider::new(&mut self.sky.opacity,0.10..=1.).text("Panel opacity"));
+ ui.add(Slider::new(&mut self.sky.radius,0..=24).text("Corner radius"));
+ ui.checkbox(&mut self.sky.hover_header,"Show title and close button only on hover");
+ ComboBox::from_label("Header font").selected_text(&self.sky.header_font).show_ui(ui,|ui|{
+ for name in &self.fonts{ui.selectable_value(&mut self.sky.header_font,name.clone(),RichText::new(name).font(title_font(name,&self.fonts,15.)));}
+ });
+ ui.add(Slider::new(&mut self.sky.header_size,11.0..=24.).text("Header text size"));
  ui.separator();ui.label(RichText::new("WALLPAPER").color(MINT));
  ui.horizontal(|ui|{for(i,name)in PAPER.iter().enumerate(){ui.selectable_value(&mut self.sky.wallpaper,i,*name);}});
  if ui.button("Apply selection to Windows wallpaper").clicked(){apply_wallpaper(&background(self.sky.wallpaper))}
  ui.separator();
- ui.horizontal(|ui|{
- for (install,title) in [(true,"Add Windows desktop menu"),(false,"Remove menu")]{if ui.button(title).clicked(){match integrate(install){Ok(())=>{self.sky.menu_disabled=!install;self.dirty=true},Err(e)=>notice(&e.to_string())}}}
+ ComboBox::from_label("Create star · modifier + right-click").selected_text(self.sky.shortcut.label()).show_ui(ui,|ui|{
+ for key in [Shortcut::Alt,Shortcut::Ctrl,Shortcut::Shift,Shortcut::AltShift,Shortcut::Off]{ui.selectable_value(&mut self.sky.shortcut,key,key.label());}
  });
  ui.label("Right-drag between stars to link or unlink. Right-click a star to edit. Double-click empty sky to toggle lines.");
  ui.label("Desktop mode uses the current Windows wallpaper. Use the tray icon to return here.");
@@ -756,13 +795,11 @@ impl App {
                 i.pointer.any_down(),
             )
         });
+        let press = right_press();
         let cmd = ACTION.swap(0, Ordering::AcqRel);
         if cmd != 0 {
             let pos = if self.desktop {
-                let (x, y) = menu_origin().unwrap_or_else(|| {
-                    let (x, y, ..) = cursor();
-                    (x, y)
-                });
+                let (x, y, ..) = cursor();
                 let wr = work();
                 pos2((x - wr.left) as f32, (y - wr.top) as f32) / c.pixels_per_point()
             } else {
@@ -854,6 +891,25 @@ impl App {
         let modal = self.settings || self.edit.is_some() || self.menu.is_some();
         let over = |at| panel.is_some_and(|b| b.contains(at));
         let mut drop_point = m;
+        let keys = if self.desktop {
+            modifiers()
+        } else {
+            c.input(|i| {
+                u8::from(i.modifiers.alt)
+                    | u8::from(i.modifiers.ctrl) << 1
+                    | u8::from(i.modifiers.shift) << 2
+            })
+        };
+        let armed = self.sky.shortcut.matches(keys);
+        let create = press.and_then(|(x, y, mask)| {
+            let pt = pos2(x as f32, y as f32) / c.pixels_per_point();
+            (self.desktop
+                && self.sky.shortcut.matches(mask)
+                && r.contains(pt)
+                && hit(pt).is_none()
+                && !over(pt))
+            .then_some(pt)
+        });
         #[cfg(windows)]
         if !self.desktop && c.input(|i| !i.raw.dropped_files.is_empty()) {
             let (x, y) = client_cursor(self.hwnd);
@@ -864,7 +920,8 @@ impl App {
             let wr = work();
             let raw = pos2((x - wr.left) as f32, (y - wr.top) as f32) / c.pixels_per_point();
             drop_point = raw;
-            let pass = self.resize.is_none()
+            let pass = !armed
+                && self.resize.is_none()
                 && !modal
                 && !held
                 && self.drag.is_none()
@@ -973,7 +1030,11 @@ impl App {
             );
         }
         if !modal && self.resize.is_none() {
-            if let Some(i) = active {
+            if let Some(pt) = create {
+                self.close(c);
+                self.menu = Some(pt);
+                c.request_repaint();
+            } else if let Some(i) = active {
                 c.set_cursor_icon(CursorIcon::PointingHand);
                 let a = points[i];
                 let gal = p.layout_no_wrap(
@@ -1000,7 +1061,7 @@ impl App {
                 if l || rt {
                     self.close(c)
                 }
-                if rt {
+                if rt && !self.desktop {
                     self.menu = Some(m)
                 }
                 if dbl && !self.desktop {
@@ -1095,6 +1156,38 @@ mod tests {
         frame(&mut app, grip + vec2(80., 25.), false, false, &[]);
         assert_eq!(app.sky.stars[0].panel_size, Some([383., 217.]));
         app.dirty = false;
+    }
+    #[test]
+    fn desktop_picker() {
+        let ctx = Context::default();
+        let mut app = App::default();
+        app.desktop = true;
+        app.ir = Some(mpsc::channel().1);
+        app.fonts = fonts(&ctx);
+        let frame = |app: &mut App, mask: u8| {
+            PRESS.with(|p| p.set(Some((305, 280, mask))));
+            let _ = ctx.run(
+                RawInput {
+                    screen_rect: Some(Rect::from_min_size(Pos2::ZERO, vec2(1200., 800.))),
+                    ..Default::default()
+                },
+                |c| app.draw(c),
+            );
+        };
+        frame(&mut app, 0);
+        assert!(app.menu.is_none());
+        frame(&mut app, 1);
+        assert_eq!(app.menu, Some(pos2(305., 280.)));
+        app.menu = None;
+        app.sky.shortcut = Shortcut::Ctrl;
+        frame(&mut app, 1);
+        assert!(app.menu.is_none());
+        frame(&mut app, 2);
+        assert_eq!(app.menu, Some(pos2(305., 280.)));
+        app.menu = None;
+        app.sky.shortcut = Shortcut::Off;
+        frame(&mut app, 2);
+        assert!(app.menu.is_none());
     }
     #[test]
     fn pointer_sequence() {

@@ -44,13 +44,15 @@ pub fn double_time() -> u32 {
     500
 }
 pub fn monitor(_: bool, _: egui::Context) {}
-pub fn integrate(_: bool) -> std::io::Result<()> {
-    Ok(())
+pub fn modifiers() -> u8 {
+    0
 }
 pub fn tray(_: usize, _: bool) {}
 pub fn native_menu(_: usize, _: &str) -> std::io::Result<()> {
     Ok(())
 }
-pub fn menu_origin() -> Option<(i32, i32)> {
-    None
+
+thread_local! {pub static PRESS:std::cell::Cell<Option<(i16,i16,u8)>>=const{std::cell::Cell::new(None)};}
+pub fn right_press() -> Option<(i16, i16, u8)> {
+    PRESS.with(|p| p.take())
 }
