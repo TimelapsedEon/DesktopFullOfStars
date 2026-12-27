@@ -1,6 +1,10 @@
-# Desktop Full of Stars 0.3.0
+# Desktop Full of Stars 0.4.0
 
 A Windows x64 desktop launcher built in Rust with egui and OpenGL. All stars are user-created. Wallpapers are ordinary PNGs independent of the layout.
+
+## Show Desktop and Aero Peek
+
+Protection runs automatically. Right-click the tray icon for **Desktop status** or **Toggle Show Desktop protection**. See [Desktop integration](Desktop-integration.md) for the design tradeoffs, native Windows test steps and remaining limitations.
 
 ## First run or upgrade
 
@@ -26,7 +30,7 @@ The layout lives at %LOCALAPPDATA%\DesktopFullOfStars\sky.json. Back it up befor
 
 ## Validation and limitations
 
-Cross-compiled for x64 Windows with Rust 1.88 and MinGW-w64. Eight Linux tests cover geometry, graph edits, persistence, migration and headless pointer/drop/resize events. Native Windows Explorer drag-and-drop, modifier timing, GPU transparency, Win+D behavior, DPI and interactions with Fences still require Windows validation. The desktop surface is an independent tool window. It does not inject into Explorer or automatically hide desktop icons. Fences can also consume double-clicks.
+Cross-compiled for x64 Windows with Rust 1.88 and MinGW-w64. Twelve Linux tests cover geometry, graph edits, persistence, migration headless pointer/drop/resize events and simulated desktop ordering transitions. Native Windows Explorer drag-and-drop, modifier timing, GPU transparency, Win+D behavior, DPI and interactions with Fences still require Windows validation. The desktop surface is an independent tool window. It does not inject into Explorer or automatically hide desktop icons. Fences can also consume double-clicks.
 
 Folder enumeration runs on a worker and refreshes on directory timestamp changes. Members open via Windows Shell. Third-party context menu extensions may have limitations. No live background blur, drag-out, internal reordering or physical file transfers. Primary monitor only.
 

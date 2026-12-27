@@ -17,3 +17,7 @@ fn main() {
 fn main() {
     eprintln!("Requires Windows 10 or newer.")
 }
+#[cfg(windows)]
+mod desktop;
+#[cfg(any(test, windows))]
+mod placement;

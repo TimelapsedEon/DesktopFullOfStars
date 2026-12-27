@@ -110,6 +110,7 @@ pub fn cursor() -> (i32, i32, bool, bool) {
     }
 }
 pub static ACTION: AtomicUsize = AtomicUsize::new(0);
+static TASKBAR: AtomicUsize = AtomicUsize::new(0);
 const TRAY: u32 = WM_APP + 110;
 const REQUEST: u32 = WM_APP + 111;
 // A stationary pointer can enter click-through mode without a new WM_MOUSEMOVE.
@@ -126,6 +127,21 @@ unsafe extern "system" fn callback(
     _: usize,
     _: usize,
 ) -> LRESULT {
+    if msg != 0 && msg as usize == TASKBAR.load(Ordering::Acquire) {
+        crate::desktop::shell_changed();
+        tray(w as usize, true);
+        return 0;
+    }
+    if w as usize == LAYER.load(Ordering::Acquire) {
+        if msg == WM_TIMER && a == crate::desktop::TIMER {
+            crate::desktop::tick(w);
+            return 0;
+        }
+        if msg == WM_NCDESTROY {
+            LAYER.store(0, Ordering::Release);
+            crate::desktop::shutdown(w);
+        }
+    }
     // Winit rewrites extended styles when toggling click-through.
     // Preserve the tool-window flag and prevent activation raising the layer over apps.
     if w as usize == LAYER.load(Ordering::Acquire) && b != 0 {
@@ -157,14 +173,33 @@ unsafe extern "system" fn callback(
         }
         if b == WM_RBUTTONUP as isize {
             let m = CreatePopupMenu();
-            for (i, s) in LABELS.iter().chain(["Quit"].iter()).enumerate() {
+            let layer = w as usize == LAYER.load(Ordering::Acquire);
+            for (i, s) in LABELS.iter().enumerate() {
                 AppendMenuW(m, MF_STRING, i + 1, wide(s).as_ptr());
             }
+            if layer {
+                AppendMenuW(m, MF_SEPARATOR, 0, nil());
+                AppendMenuW(m, MF_STRING, 9, wide("Desktop status").as_ptr());
+                AppendMenuW(
+                    m,
+                    MF_STRING,
+                    10,
+                    wide("Toggle Show Desktop protection").as_ptr(),
+                );
+            }
+            AppendMenuW(m, MF_STRING, 8, wide("Quit").as_ptr());
             let (x, y, ..) = cursor();
             SetForegroundWindow(w);
             let k = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, x, y, 0, w, nil());
             DestroyMenu(m);
-            ACTION.store(if k == 7 { 8 } else { k as usize }, Ordering::Release);
+            match k {
+                9 => notice(&crate::desktop::status()),
+                10 => {
+                    crate::desktop::toggle(w);
+                    notice(&crate::desktop::status())
+                }
+                _ => ACTION.store(k as usize, Ordering::Release),
+            }
         }
         return 0;
     }
@@ -185,6 +220,10 @@ pub fn tray(hwnd: usize, add: bool) {
         d.hWnd = hwnd as _;
         d.uID = 1;
         if add {
+            TASKBAR.store(
+                RegisterWindowMessageW(wide("TaskbarCreated").as_ptr()) as usize,
+                Ordering::Release,
+            );
             SetWindowSubclass(d.hWnd, Some(callback), 1, 0);
             d.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP;
             d.uCallbackMessage = TRAY;
@@ -361,6 +400,9 @@ pub fn tool_window(hwnd: usize) {
     unsafe {
         let w = hwnd as HWND;
         LAYER.store(hwnd, Ordering::Release);
+        crate::desktop::install(w);
+        let flags = GetWindowLongW(w, GWL_STYLE) as u32;
+        SetWindowLongW(w, GWL_STYLE, (flags & !WS_MINIMIZEBOX) as i32);
         let style = GetWindowLongW(w, GWL_EXSTYLE) as u32;
         SetWindowLongW(
             w,
